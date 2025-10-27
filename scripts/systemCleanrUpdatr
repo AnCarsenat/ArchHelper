@@ -1,0 +1,203 @@
+#!/bin/bash
+
+# Safe Arch Linux System Updater & Cleaner
+# This script NEVER auto-removes packages without explicit confirmation
+# Usage: sudo ./safe-arch-update.sh [--aggressive]
+
+set -e
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Check if running as root for system operations
+if [ "$EUID" -ne 0 ]; then 
+    echo -e "${RED}Please run as root (sudo)${NC}"
+    exit 1
+fi
+
+AGGRESSIVE_MODE=false
+if [ "$1" = "--aggressive" ]; then
+    AGGRESSIVE_MODE=true
+    echo -e "${YELLOW}Running in AGGRESSIVE mode (will prompt for orphan removal)${NC}"
+fi
+
+echo -e "${GREEN}=== Safe Arch Linux System Update & Cleanup ===${NC}"
+echo "Started: $(date)"
+echo ""
+
+# Function to check if command exists
+command_exists() {
+    command -v "$1" &> /dev/null
+}
+
+# ============================================
+# STEP 1: Fix keyring issues (common problem)
+# ============================================
+echo -e "${BLUE}[1/9] Checking keyring...${NC}"
+if pacman-key --list-keys &> /dev/null; then
+    echo "✓ Keyring is healthy"
+else
+    echo -e "${YELLOW}⚠ Keyring issues detected, attempting fix...${NC}"
+    pacman-key --init
+    pacman-key --populate archlinux
+    pacman -Sy --noconfirm archlinux-keyring
+fi
+
+# ============================================
+# STEP 2: Update mirrorlist (optional but good)
+# ============================================
+echo -e "${BLUE}[2/9] Updating mirrorlist...${NC}"
+if command_exists reflector; then
+    echo "Using reflector to find fastest mirrors..."
+    reflector --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist
+    echo "✓ Mirrorlist updated"
+else
+    echo "⊘ Reflector not installed, skipping mirror update"
+    echo "  Install with: pacman -S reflector"
+fi
+
+# ============================================
+# STEP 3: Refresh package databases
+# ============================================
+echo -e "${BLUE}[3/9] Refreshing package databases...${NC}"
+pacman -Syy
+echo "✓ Package databases refreshed"
+
+# ============================================
+# STEP 4: Update official packages
+# ============================================
+echo -e "${BLUE}[4/9] Updating official packages...${NC}"
+pacman -Su --noconfirm
+echo "✓ Official packages updated"
+
+# ============================================
+# STEP 5: Update AUR packages (if yay exists)
+# ============================================
+echo -e "${BLUE}[5/9] Checking for AUR updates...${NC}"
+if command_exists yay; then
+    echo "Updating AUR packages via yay..."
+    # Run yay as the user who called sudo
+    REAL_USER=$(who am i | awk '{print $1}')
+    if [ -n "$REAL_USER" ]; then
+        sudo -u "$REAL_USER" yay -Syu --noconfirm
+        echo "✓ AUR packages updated"
+    else
+        echo "⚠ Could not determine user, run 'yay -Syu' manually"
+    fi
+else
+    echo "⊘ yay not found, skipping AUR updates"
+    echo "  Install with: git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si"
+fi
+
+# ============================================
+# STEP 6: Clean package cache (safe)
+# ============================================
+echo -e "${BLUE}[6/9] Cleaning package cache...${NC}"
+echo "Removing old cached packages (keeps 3 most recent versions)..."
+paccache -r
+echo "✓ Package cache cleaned"
+
+# Optional: Remove all uninstalled package cache
+read -p "Remove cache of uninstalled packages? (y/N): " -n 1 -r
+echo
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    paccache -ruk0
+    echo "✓ Uninstalled package cache removed"
+fi
+
+# ============================================
+# STEP 7: List orphaned packages (NEVER auto-remove)
+# ============================================
+echo -e "${BLUE}[7/9] Checking for orphaned packages...${NC}"
+ORPHANS=$(pacman -Qdtq)
+if [ -n "$ORPHANS" ]; then
+    echo -e "${YELLOW}Found orphaned packages:${NC}"
+    pacman -Qdt
+    echo ""
+    
+    if [ "$AGGRESSIVE_MODE" = true ]; then
+        read -p "Do you want to remove these orphaned packages? (y/N): " -n 1 -r
+        echo
+        if [[ $REPLY =~ ^[Yy]$ ]]; then
+            pacman -Rns $(pacman -Qdtq) --noconfirm
+            echo "✓ Orphaned packages removed"
+        else
+            echo "⊘ Orphaned packages kept"
+        fi
+    else
+        echo "⊘ Orphaned packages found but NOT removed (use --aggressive to prompt for removal)"
+        echo "  To remove manually: sudo pacman -Rns \$(pacman -Qdtq)"
+    fi
+else
+    echo "✓ No orphaned packages found"
+fi
+
+# ============================================
+# STEP 8: Check for .pacnew files
+# ============================================
+echo -e "${BLUE}[8/9] Checking for .pacnew config files...${NC}"
+PACNEW_FILES=$(find /etc -name "*.pacnew" 2>/dev/null)
+if [ -n "$PACNEW_FILES" ]; then
+    echo -e "${YELLOW}Found .pacnew files (new configs from updates):${NC}"
+    echo "$PACNEW_FILES"
+    echo ""
+    echo "⚠ Review these files manually and merge changes if needed"
+    echo "  Use: pacdiff (from pacman-contrib) or vimdiff"
+else
+    echo "✓ No .pacnew files found"
+fi
+
+# ============================================
+# STEP 9: Check for failed systemd services
+# ============================================
+echo -e "${BLUE}[9/9] Checking for failed services...${NC}"
+FAILED=$(systemctl --failed --no-pager --no-legend | wc -l)
+if [ "$FAILED" -gt 0 ]; then
+    echo -e "${YELLOW}Found $FAILED failed services:${NC}"
+    systemctl --failed
+    echo ""
+    echo "⚠ Check these services with: systemctl status <service>"
+else
+    echo "✓ No failed services"
+fi
+
+# ============================================
+# Summary
+# ============================================
+echo ""
+echo -e "${GREEN}=== Update & Cleanup Complete ===${NC}"
+echo "Finished: $(date)"
+echo ""
+echo "Summary:"
+echo "  ✓ Package databases refreshed"
+echo "  ✓ System packages updated"
+if command_exists yay; then
+    echo "  ✓ AUR packages updated"
+fi
+echo "  ✓ Package cache cleaned"
+if [ -n "$ORPHANS" ] && [ "$AGGRESSIVE_MODE" = true ]; then
+    echo "  ⚠ Orphaned packages reviewed"
+fi
+if [ -n "$PACNEW_FILES" ]; then
+    echo "  ⚠ .pacnew files need review"
+fi
+
+echo ""
+echo -e "${YELLOW}IMPORTANT NOTES:${NC}"
+echo "  • This script NEVER auto-removes packages without confirmation"
+echo "  • Orphaned packages are listed but NOT removed (unless --aggressive)"
+echo "  • Always review .pacnew files manually"
+echo "  • Reboot if kernel was updated: uname -r vs pacman -Q linux"
+echo ""
+echo "Check kernel version:"
+CURRENT_KERNEL=$(uname -r)
+INSTALLED_KERNEL=$(pacman -Q linux | awk '{print $2}')
+echo "  Current: $CURRENT_KERNEL"
+echo "  Installed: $INSTALLED_KERNEL"
+if [[ "$CURRENT_KERNEL" != *"$INSTALLED_KERNEL"* ]]; then
+    echo -e "  ${RED}⚠ REBOOT REQUIRED - Kernel was updated!${NC}"
+fi
